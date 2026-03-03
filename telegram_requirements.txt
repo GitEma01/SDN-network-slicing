@@ -1,0 +1,6 @@
+influxdb-client==1.38.0
+asyncio
+requests
+python-telegram-bot==20.6
+pytz==2023.3
+

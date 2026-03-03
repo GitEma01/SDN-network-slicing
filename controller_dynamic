@@ -1,0 +1,689 @@
+from ryu.base import app_manager
+from ryu.controller import ofp_event
+from ryu.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER
+from ryu.controller.handler import set_ev_cls
+from ryu.ofproto import ofproto_v1_3
+from ryu.lib.packet import packet
+from ryu.lib.packet import ethernet
+from ryu.lib.packet import ether_types
+from ryu.lib.packet import arp
+from ryu.lib.packet import ipv4
+from ryu.lib.packet import udp
+import threading
+import time
+from collections import defaultdict
+
+# CDNs MAC Address definitions 
+CDNS_MAC = [
+    '00:00:00:00:00:01',  # CDN1
+    '00:00:00:00:00:02'   # CDN2  
+]
+
+# HOSTs MAC Address definitions 
+HOSTS_MAC = [
+    '00:00:00:00:00:03',  # H3
+    '00:00:00:00:00:04'   # H4
+]
+
+# SERVICE SLICING - Costanti
+VIDEO_PORT = 9999
+VIDEO_PRIORITY = 100
+NORMAL_PRIORITY = 10
+DYNAMIC_PRIORITY = 50  # Priorità per traffico normale su link premium
+CAPTURE_PRIORITY = 50
+MONITOR_INTERVAL = 5
+
+# DYNAMIC SLICING - Parametri
+BANDWIDTH_THRESHOLD = 0.7  # 70% utilizzo per permettere traffico normale
+PREEMPTION_THRESHOLD = 0.9  # 90% utilizzo per preemption immediata
+PREMIUM_LINK_CAPACITY_MBPS = 6  # Capacità link premium in Mbps
+
+# PORT MAPPING 
+OUT_PORT_MAP = {
+    1: {
+        CDNS_MAC[0]: 1, CDNS_MAC[1]: 2,
+        "to_s2": 3, "to_s4": 4,
+    },
+    2: {"from_s1": 1, "to_s3": 2, "to_s6_premium": 3},
+    3: {"from_s2": 1, "to_s6": 2},
+    4: {"from_s1": 1, "to_s5": 2, "to_s6_premium": 3},
+    5: {"from_s4": 1, "to_s6": 2},
+    6: {
+        "from_s3": 1, "from_s2_premium": 2, HOSTS_MAC[0]: 3,
+        "from_s5": 4, "from_s4_premium": 5, HOSTS_MAC[1]: 6,
+    }
+}
+
+class SlicingController(app_manager.RyuApp):
+    OFP_VERSIONS = [ofproto_v1_3.OFP_VERSION]
+
+    def __init__(self, *args, **kwargs):
+        super(SlicingController, self).__init__(*args, **kwargs)
+        
+        self.CDN1 = CDNS_MAC[0]
+        self.CDN2 = CDNS_MAC[1]
+        self.H3 = HOSTS_MAC[0]
+        self.H4 = HOSTS_MAC[1]
+        
+        # Strutture per monitoring e service slicing
+        self.datapaths = {}
+        self.flow_stats = defaultdict(dict)
+        self.video_flows = set()
+        self.monitor_active = True
+        
+        # DYNAMIC SLICING - Nuove strutture dati
+        self.premium_links = {
+            # Monitora utilizzo dei link premium
+            2: {'port': 3, 'usage_mbps': 0, 'capacity_mbps': PREMIUM_LINK_CAPACITY_MBPS},  # s2->s6
+            4: {'port': 3, 'usage_mbps': 0, 'capacity_mbps': PREMIUM_LINK_CAPACITY_MBPS},  # s4->s6
+        }
+        self.dynamic_flows = set()  # Traccia flussi normali su link premium
+        self.pending_preemptions = set()  # Flussi da rimuovere per preemption
+        
+        # Thread monitoring
+        self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        self.monitor_thread.start()
+        
+        # Thread dynamic slicing
+        self.dynamic_thread = threading.Thread(target=self._dynamic_slicing_loop, daemon=True)
+        self.dynamic_thread.start()
+        
+        self.logger.info("Controller avviato con DYNAMIC SLICING + topology + service slicing")
+
+    def _monitor_loop(self):
+        while self.monitor_active:
+            time.sleep(MONITOR_INTERVAL)
+            if self.datapaths:
+                self._request_all_flow_stats()
+                self._update_premium_links_usage()
+                
+    def _dynamic_slicing_loop(self):
+        """Loop principale per gestione dynamic slicing"""
+        while self.monitor_active:
+            time.sleep(2)  # Controllo più frequente per reattività
+            self._manage_dynamic_flows()
+            
+    def _update_premium_links_usage(self):
+        """Aggiorna statistiche utilizzo link premium"""
+        for dpid, link_info in self.premium_links.items():
+            if dpid in self.datapaths:
+                # Calcola utilizzo basato su statistiche port
+                self._request_port_stats(dpid, link_info['port'])
+                
+    def _request_port_stats(self, dpid, port):
+        """Richiede statistiche porta specifica"""
+        if dpid in self.datapaths:
+            dp = self.datapaths[dpid]
+            parser = dp.ofproto_parser
+            req = parser.OFPPortStatsRequest(dp, 0, port)
+            dp.send_msg(req)
+
+    def _manage_dynamic_flows(self):
+        """Gestisce allocazione dinamica delle risorse premium"""
+        for dpid, link_info in self.premium_links.items():
+            usage_ratio = link_info['usage_mbps'] / link_info['capacity_mbps']
+            
+            if usage_ratio < BANDWIDTH_THRESHOLD:
+                # Link sottoutilizzato - permetti traffico normale
+                self._allow_normal_traffic_on_premium(dpid)
+                
+            elif usage_ratio > PREEMPTION_THRESHOLD:
+                # Link sovraccarico - rimuovi traffico normale
+                self._preempt_normal_traffic(dpid)
+                
+        self._process_pending_preemptions()
+
+    def _allow_normal_traffic_on_premium(self, dpid):
+        """Permette traffico normale su link premium sottoutilizzati"""
+        if dpid not in self.datapaths:
+            return
+            
+        datapath = self.datapaths[dpid]
+        
+        # Identifica percorsi alternativi premium per traffico normale
+        if dpid == 2:  # s2 - può instradare traffico CDN1<->H3 su premium
+            self._install_dynamic_flow_rule(
+                datapath, self.CDN1, self.H3, 
+                OUT_PORT_MAP[dpid]["to_s6_premium"], "CDN1->H3_premium"
+            )
+            self._install_dynamic_flow_rule(
+                datapath, self.H3, self.CDN1,
+                OUT_PORT_MAP[dpid]["from_s1"], "H3->CDN1_premium"
+            )
+            
+        elif dpid == 4:  # s4 - può instradare traffico CDN2<->H4 su premium
+            self._install_dynamic_flow_rule(
+                datapath, self.CDN2, self.H4,
+                OUT_PORT_MAP[dpid]["to_s6_premium"], "CDN2->H4_premium"
+            )
+            self._install_dynamic_flow_rule(
+                datapath, self.H4, self.CDN2,
+                OUT_PORT_MAP[dpid]["from_s1"], "H4->CDN2_premium"
+            )
+
+    def _install_dynamic_flow_rule(self, datapath, src_mac, dst_mac, out_port, flow_id):
+        """Installa regola dinamica per traffico normale su link premium"""
+        parser = datapath.ofproto_parser
+        
+        # Regola per traffico NON-UDP (normale) con priorità dinamica
+        match = parser.OFPMatch(
+            eth_src=src_mac,
+            eth_dst=dst_mac,
+            eth_type=ether_types.ETH_TYPE_IP
+        )
+        
+        # Esclude traffico UDP per evitare conflitti con video
+        actions = [parser.OFPActionOutput(out_port)]
+        
+        # Timeout breve per permettere rapida rimozione
+        self.add_flow(datapath, DYNAMIC_PRIORITY, match, actions, idle_timeout=10)
+        
+        # Traccia il flusso dinamico
+        self.dynamic_flows.add((datapath.id, src_mac, dst_mac, flow_id))
+        
+        self.logger.info(f"DYNAMIC FLOW installato su s{datapath.id}: {flow_id}")
+
+    def _preempt_normal_traffic(self, dpid):
+        """Rimuove traffico normale per fare spazio al video"""
+        if dpid not in self.datapaths:
+            return
+            
+        # Marca tutti i flussi dinamici per rimozione
+        flows_to_remove = [f for f in self.dynamic_flows if f[0] == dpid]
+        
+        for flow in flows_to_remove:
+            self.pending_preemptions.add(flow)
+            self.logger.warning(f"PREEMPTION: Marcato per rimozione flusso {flow[3]} su s{dpid}")
+
+    def _process_pending_preemptions(self):
+        """Processa rimozioni flussi in attesa"""
+        for flow in list(self.pending_preemptions):
+            dpid, src_mac, dst_mac, flow_id = flow
+            
+            if dpid in self.datapaths:
+                self._remove_dynamic_flow(self.datapaths[dpid], src_mac, dst_mac)
+                self.dynamic_flows.discard(flow)
+                self.pending_preemptions.discard(flow)
+                
+                self.logger.info(f"PREEMPTION: Rimosso flusso dinamico {flow_id} da s{dpid}")
+
+    def _remove_dynamic_flow(self, datapath, src_mac, dst_mac):
+        """Rimuove regola flusso dinamico specifica"""
+        parser = datapath.ofproto_parser
+        ofproto = datapath.ofproto
+        
+        match = parser.OFPMatch(
+            eth_src=src_mac,
+            eth_dst=dst_mac,
+            eth_type=ether_types.ETH_TYPE_IP
+        )
+        
+        mod = parser.OFPFlowMod(
+            datapath=datapath,
+            command=ofproto.OFPFC_DELETE,
+            out_port=ofproto.OFPP_ANY,
+            out_group=ofproto.OFPG_ANY,
+            priority=DYNAMIC_PRIORITY,
+            match=match
+        )
+        datapath.send_msg(mod)
+
+    def _request_all_flow_stats(self):
+        for dp in self.datapaths.values():
+            parser = dp.ofproto_parser
+            req = parser.OFPFlowStatsRequest(dp)
+            dp.send_msg(req)
+
+    def _print_network_status(self):
+        print("\n" + "="*80)
+        print(f" DYNAMIC NETWORK SLICING STATUS - {time.strftime('%H:%M:%S')}")
+        print("="*80)
+        
+        # Stato link premium
+        print("\nPREMIUM LINKS STATUS:")
+        print("-" * 40)
+        for dpid, link_info in self.premium_links.items():
+            usage_ratio = link_info['usage_mbps'] / link_info['capacity_mbps']
+            status = "AVAILABLE" if usage_ratio < BANDWIDTH_THRESHOLD else "CONGESTED" if usage_ratio > PREEMPTION_THRESHOLD else "BUSY"
+            print(f"  s{dpid} premium: {link_info['usage_mbps']:.1f}/{link_info['capacity_mbps']} Mbps ({usage_ratio:.1%}) - {status}")
+        
+        # Flussi dinamici attivi
+        print(f"\nDYNAMIC FLOWS: {len(self.dynamic_flows)} active")
+        for flow in self.dynamic_flows:
+            print(f"  s{flow[0]}: {flow[3]}")
+            
+        # Preemptions in corso
+        if self.pending_preemptions:
+            print(f"\nPENDING PREEMPTIONS: {len(self.pending_preemptions)}")
+            for flow in self.pending_preemptions:
+                print(f"  s{flow[0]}: {flow[3]} (removing...)")
+        
+        total_video = total_normal = total_dropped = total_dynamic = 0
+        
+        for dpid, flows in self.flow_stats.items():
+            if not flows:
+                continue
+                
+            print(f"\nSWITCH s{dpid}:")
+            print("-" * 50)
+            
+            for flow_key, stats in flows.items():
+                if stats['packet_count'] == 0:
+                    continue
+                    
+                # Identifica il tipo di flow
+                if stats['is_video']:
+                    flow_type = "VIDEO"
+                    total_video += 1
+                elif stats['is_dropped']:
+                    flow_type = "DROPPED"
+                    total_dropped += 1
+                elif stats['priority'] == DYNAMIC_PRIORITY:
+                    flow_type = "DYNAMIC"
+                    total_dynamic += 1
+                else:
+                    flow_type = "NORMAL"
+                    total_normal += 1
+                
+                print(f"  {flow_type:8} | {flow_key}")
+                print(f"    Bitrate: {stats['bitrate_mbps']:.2f} Mbps")
+                print(f"    Packets: {stats['packet_count']} ({stats['pps']:.1f} pps)")
+                print(f"    Duration: {stats['duration']:.1f}s")
+                print(f"    Priority: {stats['priority']}")
+                if stats['is_dropped']:
+                    print(f"    Status: BLOCKED")
+                print()
+        
+        print(f"\nSUMMARY:")
+        print(f"  Video flows: {total_video}")
+        print(f"  Normal flows: {total_normal}")
+        print(f"  Dynamic flows: {total_dynamic}")
+        print(f"  Dropped flows: {total_dropped}")
+        print(f"  Video flows tracked: {len(self.video_flows)}")
+        print("="*80)
+
+    def _get_host_name(self, mac):
+        mapping = {
+            self.CDN1: "CDN1", self.CDN2: "CDN2",
+            self.H3: "H3(premium)", self.H4: "H4(premium)"
+        }
+        return mapping.get(mac, f"({mac[-5:]})")
+
+    # METODI CORE - TOPOLOGY SLICING (invariati)
+    def get_out_port(self, dpid, src_mac, dst_mac):
+        if dpid in OUT_PORT_MAP:
+            port_map = OUT_PORT_MAP[dpid]
+            
+            if dst_mac in port_map:
+                return port_map[dst_mac]
+            
+            if dpid == 1:
+                if src_mac == self.CDN1 or dst_mac == self.CDN1:
+                    return port_map["to_s2"] if dst_mac != self.CDN1 else port_map[src_mac]
+                elif src_mac == self.CDN2 or dst_mac == self.CDN2:
+                    return port_map["to_s4"] if dst_mac != self.CDN2 else port_map[src_mac]
+            elif dpid == 2:
+                if src_mac == self.CDN1:
+                    return port_map["to_s3"]
+                elif dst_mac == self.CDN1:
+                    return port_map["from_s1"]
+            elif dpid == 3:
+                if src_mac == self.CDN1:
+                    return port_map["to_s6"]
+                elif dst_mac == self.CDN1:
+                    return port_map["from_s2"]
+            elif dpid == 4:
+                if src_mac == self.CDN2:
+                    return port_map["to_s5"]
+                elif dst_mac == self.CDN2:
+                    return port_map["from_s1"]
+            elif dpid == 5:
+                if src_mac == self.CDN2:
+                    return port_map["to_s6"]
+                elif dst_mac == self.CDN2:
+                    return port_map["from_s4"]
+            elif dpid == 6:
+                if dst_mac == self.H3:
+                    return port_map[self.H3]
+                elif dst_mac == self.H4:
+                    return port_map[self.H4]
+                elif src_mac == self.H3:
+                    return port_map["from_s3"]
+                elif src_mac == self.H4:
+                    return port_map["from_s5"]
+        return None
+
+    def is_topology_allowed(self, src_mac, dst_mac):
+        allowed_pairs = [
+            (self.CDN1, self.H3), (self.H3, self.CDN1),
+            (self.CDN2, self.H4), (self.H4, self.CDN2)
+        ]
+        return (src_mac, dst_mac) in allowed_pairs
+
+    def is_video_allowed(self, src_mac, dst_mac):
+        return (src_mac, dst_mac) in [
+            (self.CDN1, self.H3), (self.H3, self.CDN1),
+            (self.CDN2, self.H4), (self.H4, self.CDN2)
+        ]
+
+    def add_flow(self, datapath, priority, match, actions, buffer_id=None, idle_timeout=0):
+        ofproto = datapath.ofproto
+        parser = datapath.ofproto_parser
+        inst = [parser.OFPInstructionActions(ofproto.OFPIT_APPLY_ACTIONS, actions)]
+        
+        if buffer_id:
+            mod = parser.OFPFlowMod(
+                datapath=datapath, buffer_id=buffer_id, priority=priority,
+                match=match, instructions=inst, idle_timeout=idle_timeout
+            )
+        else:
+            mod = parser.OFPFlowMod(
+                datapath=datapath, priority=priority, match=match,
+                instructions=inst, idle_timeout=idle_timeout
+            )
+        datapath.send_msg(mod)
+
+    def add_mac_flow(self, datapath, src_mac, dst_mac, out_port, priority=NORMAL_PRIORITY):
+        parser = datapath.ofproto_parser
+        match = parser.OFPMatch(eth_src=src_mac, eth_dst=dst_mac)
+        actions = [parser.OFPActionOutput(out_port)]
+        self.add_flow(datapath, priority, match, actions)
+        
+    def add_arp_flow(self, datapath, src_mac, out_port, priority=20):
+        parser = datapath.ofproto_parser
+        match = parser.OFPMatch(
+            eth_type=ether_types.ETH_TYPE_ARP,
+            eth_src=src_mac,
+            eth_dst="ff:ff:ff:ff:ff:ff"
+        )
+        actions = [parser.OFPActionOutput(out_port)]
+        self.add_flow(datapath, priority, match, actions)
+
+    def add_udp_capture_rule(self, datapath, src_mac, dst_mac, out_port):
+        """Aggiunge regola per catturare traffico UDP e mandarlo al controller"""
+        parser = datapath.ofproto_parser
+        ofproto = datapath.ofproto
+        dpid = datapath.id
+        
+        actual_out_port = out_port
+        route_type = "STANDARD"
+        
+        match = parser.OFPMatch(
+            eth_src=src_mac,
+            eth_dst=dst_mac,
+            eth_type=ether_types.ETH_TYPE_IP,
+            ip_proto=17
+        )
+        
+        actions = [
+            parser.OFPActionOutput(ofproto.OFPP_CONTROLLER, ofproto.OFPCML_NO_BUFFER),
+            parser.OFPActionOutput(actual_out_port)
+        ]
+        self.add_flow(datapath, CAPTURE_PRIORITY, match, actions)
+        
+        self.logger.info(f"Regola cattura UDP {route_type} installata su s{dpid}: {src_mac} -> {dst_mac} via porta {actual_out_port}")
+
+    def install_video_flow_rule(self, datapath, src_mac, dst_mac, src_port, dst_port, out_port):
+        """Installa regola specifica per flusso video identificato"""
+        parser = datapath.ofproto_parser
+        
+        match = parser.OFPMatch(
+            eth_src=src_mac,
+            eth_dst=dst_mac,
+            eth_type=ether_types.ETH_TYPE_IP,
+            ip_proto=17,
+            udp_src=src_port,
+            udp_dst=dst_port
+        )
+        
+        actions = [parser.OFPActionOutput(out_port)]
+        self.add_flow(datapath, VIDEO_PRIORITY, match, actions, idle_timeout=30)
+        
+        flow_id = (src_mac, dst_mac, src_port, dst_port)
+        self.video_flows.add(flow_id)
+        
+        self.logger.info(f"REGOLA VIDEO installata su s{datapath.id}: {src_mac}->{dst_mac} {src_port}->{dst_port} via porta {out_port}")
+
+    def install_video_rules_on_all_switches(self, src_mac, dst_mac, src_port, dst_port):
+        """Installa regole video su tutti gli switch del percorso premium"""
+        
+        if (src_mac, dst_mac) == (self.CDN1, self.H3):
+            switches_and_ports = [
+                (1, OUT_PORT_MAP[1]["to_s2"]),
+                (2, OUT_PORT_MAP[2]["to_s6_premium"]),
+                (6, OUT_PORT_MAP[6][self.H3])
+            ]
+        elif (src_mac, dst_mac) == (self.H3, self.CDN1):
+            switches_and_ports = [
+                (6, OUT_PORT_MAP[6]["from_s2_premium"]),
+                (2, OUT_PORT_MAP[2]["from_s1"]),
+                (1, OUT_PORT_MAP[1][self.CDN1])
+            ]
+        elif (src_mac, dst_mac) == (self.CDN2, self.H4):
+            switches_and_ports = [
+                (1, OUT_PORT_MAP[1]["to_s4"]),
+                (4, OUT_PORT_MAP[4]["to_s6_premium"]),
+                (6, OUT_PORT_MAP[6][self.H4])
+            ]
+        elif (src_mac, dst_mac) == (self.H4, self.CDN2):
+            switches_and_ports = [
+                (6, OUT_PORT_MAP[6]["from_s4_premium"]),
+                (4, OUT_PORT_MAP[4]["from_s1"]),
+                (1, OUT_PORT_MAP[1][self.CDN2])
+            ]
+        else:
+            return
+        
+        for dpid, out_port in switches_and_ports:
+            if dpid in self.datapaths:
+                self.install_video_flow_rule(
+                    self.datapaths[dpid], src_mac, dst_mac, 
+                    src_port, dst_port, out_port
+                )
+
+    @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
+    def switch_features_handler(self, ev):
+        datapath = ev.msg.datapath
+        dpid = datapath.id
+        
+        self.datapaths[dpid] = datapath
+    
+        parser = datapath.ofproto_parser
+        match = parser.OFPMatch()
+        actions = []
+        self.add_flow(datapath, 0, match, actions)
+    
+        # TOPOLOGY SLICING - Regole base invariate
+        if dpid == 1:
+            self.add_mac_flow(datapath, self.CDN1, self.H3, OUT_PORT_MAP[dpid]["to_s2"])
+            self.add_mac_flow(datapath, self.H3, self.CDN1, OUT_PORT_MAP[dpid][self.CDN1])
+            self.add_arp_flow(datapath, self.CDN1, OUT_PORT_MAP[dpid]["to_s2"])
+            
+            self.add_mac_flow(datapath, self.CDN2, self.H4, OUT_PORT_MAP[dpid]["to_s4"])
+            self.add_mac_flow(datapath, self.H4, self.CDN2, OUT_PORT_MAP[dpid][self.CDN2])
+            self.add_arp_flow(datapath, self.CDN2, OUT_PORT_MAP[dpid]["to_s4"])
+            
+            self.add_udp_capture_rule(datapath, self.CDN1, self.H3, OUT_PORT_MAP[dpid]["to_s2"])
+            self.add_udp_capture_rule(datapath, self.CDN2, self.H4, OUT_PORT_MAP[dpid]["to_s4"])
+            self.add_udp_capture_rule(datapath, self.H3, self.CDN1, OUT_PORT_MAP[dpid][self.CDN1])
+            self.add_udp_capture_rule(datapath, self.H4, self.CDN2, OUT_PORT_MAP[dpid][self.CDN2])
+
+        elif dpid == 2:
+            self.add_mac_flow(datapath, self.CDN1, self.H3, OUT_PORT_MAP[dpid]["to_s3"])
+            self.add_mac_flow(datapath, self.H3, self.CDN1, OUT_PORT_MAP[dpid]["from_s1"])
+            self.add_arp_flow(datapath, self.CDN1, OUT_PORT_MAP[dpid]["to_s3"])
+            
+            self.add_udp_capture_rule(datapath, self.CDN1, self.H3, OUT_PORT_MAP[dpid]["to_s3"])
+            self.add_udp_capture_rule(datapath, self.H3, self.CDN1, OUT_PORT_MAP[dpid]["from_s1"])
+
+        elif dpid == 3:
+            self.add_mac_flow(datapath, self.CDN1, self.H3, OUT_PORT_MAP[dpid]["to_s6"])
+            self.add_mac_flow(datapath, self.H3, self.CDN1, OUT_PORT_MAP[dpid]["from_s2"])
+            self.add_arp_flow(datapath, self.CDN1, OUT_PORT_MAP[dpid]["to_s6"])
+
+        elif dpid == 4:
+            self.add_mac_flow(datapath, self.CDN2, self.H4, OUT_PORT_MAP[dpid]["to_s5"])
+            self.add_mac_flow(datapath, self.H4, self.CDN2, OUT_PORT_MAP[dpid]["from_s1"])
+            self.add_arp_flow(datapath, self.CDN2, OUT_PORT_MAP[dpid]["to_s5"])
+            
+            self.add_udp_capture_rule(datapath, self.CDN2, self.H4, OUT_PORT_MAP[dpid]["to_s5"])
+            self.add_udp_capture_rule(datapath, self.H4, self.CDN2, OUT_PORT_MAP[dpid]["from_s1"])
+
+        elif dpid == 5:
+            self.add_mac_flow(datapath, self.CDN2, self.H4, OUT_PORT_MAP[dpid]["to_s6"])
+            self.add_mac_flow(datapath, self.H4, self.CDN2, OUT_PORT_MAP[dpid]["from_s4"])
+            self.add_arp_flow(datapath, self.CDN2, OUT_PORT_MAP[dpid]["to_s6"])
+
+        elif dpid == 6:
+            self.add_mac_flow(datapath, self.CDN1, self.H3, OUT_PORT_MAP[dpid][self.H3])
+            self.add_mac_flow(datapath, self.H3, self.CDN1, OUT_PORT_MAP[dpid]["from_s3"])
+            self.add_mac_flow(datapath, self.CDN2, self.H4, OUT_PORT_MAP[dpid][self.H4])
+            self.add_mac_flow(datapath, self.H4, self.CDN2, OUT_PORT_MAP[dpid]["from_s5"])
+            self.add_arp_flow(datapath, self.CDN1, OUT_PORT_MAP[dpid][self.H3])
+            self.add_arp_flow(datapath, self.CDN2, OUT_PORT_MAP[dpid][self.H4])
+            
+            self.add_udp_capture_rule(datapath, self.CDN1, self.H3, OUT_PORT_MAP[dpid][self.H3])
+            self.add_udp_capture_rule(datapath, self.CDN2, self.H4, OUT_PORT_MAP[dpid][self.H4])
+            self.add_udp_capture_rule(datapath, self.H3, self.CDN1, OUT_PORT_MAP[dpid]["from_s3"])
+            self.add_udp_capture_rule(datapath, self.H4, self.CDN2, OUT_PORT_MAP[dpid]["from_s5"])
+    
+        self.logger.info(f"Switch {dpid} configurato con DYNAMIC SLICING")
+
+    @set_ev_cls(ofp_event.EventOFPPacketIn, MAIN_DISPATCHER)
+    def packet_in_handler(self, ev):
+        msg = ev.msg
+        datapath = msg.datapath
+        dpid = datapath.id
+        
+        pkt = packet.Packet(msg.data)
+        eth = pkt.get_protocols(ethernet.ethernet)[0]
+        
+        if eth.ethertype == ether_types.ETH_TYPE_LLDP:
+            return
+        
+        src_mac = eth.src
+        dst_mac = eth.dst
+        
+        self.logger.info(f"PACKET_IN DEBUG su s{dpid}: {src_mac} -> {dst_mac}")
+        
+        # Verifica topology slicing
+        if not self.is_topology_allowed(src_mac, dst_mac):
+            self.logger.warning(f"TRAFFICO BLOCCATO topology: {src_mac} -> {dst_mac}")
+            return
+
+        # Analizza se è traffico UDP (potenzialmente video)
+        ip_pkt = pkt.get_protocol(ipv4.ipv4)
+        if ip_pkt and ip_pkt.proto == 17:  # UDP
+            udp_pkt = pkt.get_protocol(udp.udp)
+            if udp_pkt:
+                self.logger.info(f"UDP DEBUG: {src_mac} -> {dst_mac}, porta {udp_pkt.src_port} -> {udp_pkt.dst_port}")
+                
+                # Controlla se è traffico video (porta 9999)
+                if udp_pkt.dst_port == VIDEO_PORT and self.is_video_allowed(src_mac, dst_mac):
+                    self.logger.info(f"TRAFFICO VIDEO RILEVATO su s{dpid}: {src_mac} -> {dst_mac} porta {udp_pkt.dst_port}")
+                    
+                    # DYNAMIC SLICING: Preemption immediata se necessario
+                    self._trigger_video_preemption(src_mac, dst_mac)
+                    
+                    # Installa regole video premium su TUTTI gli switch del percorso
+                    self.install_video_rules_on_all_switches(
+                        src_mac, dst_mac, udp_pkt.src_port, udp_pkt.dst_port
+                    )
+                    return
+                
+                elif udp_pkt.dst_port == VIDEO_PORT and not self.is_video_allowed(src_mac, dst_mac):
+                    self.logger.warning(f"VIDEO BLOCCATO direzione: {src_mac} -> {dst_mac}")
+                    return
+                
+                # Altri tipi di traffico UDP (non video)
+                self.logger.info(f"TRAFFICO UDP non-video: {src_mac} -> {dst_mac} porta {udp_pkt.dst_port}")
+
+        # Per traffico normale non-UDP, installa regola normale se necessario
+        out_port = self.get_out_port(dpid, src_mac, dst_mac)
+        if out_port:
+            parser = datapath.ofproto_parser
+            match = parser.OFPMatch(eth_src=src_mac, eth_dst=dst_mac)
+            actions = [parser.OFPActionOutput(out_port)]
+            
+            self.add_flow(datapath, NORMAL_PRIORITY, match, actions, msg.buffer_id)
+            self.logger.info(f"Flow normale su s{dpid}: {src_mac} -> {dst_mac} via porta {out_port}")
+
+    def _trigger_video_preemption(self, src_mac, dst_mac):
+        """Trigger immediato per preemption quando arriva traffico video"""
+        # Determina quale link premium sarà usato dal video
+        target_switch = None
+        
+        if (src_mac, dst_mac) in [(self.CDN1, self.H3), (self.H3, self.CDN1)]:
+            target_switch = 2  # s2 premium link
+        elif (src_mac, dst_mac) in [(self.CDN2, self.H4), (self.H4, self.CDN2)]:
+            target_switch = 4  # s4 premium link
+            
+        if target_switch and target_switch in self.premium_links:
+            # Forza preemption immediata
+            self._preempt_normal_traffic(target_switch)
+            self.logger.info(f"PREEMPTION IMMEDIATA attivata su s{target_switch} per traffico video {src_mac}->{dst_mac}")
+
+    @set_ev_cls(ofp_event.EventOFPPortStatsReply, MAIN_DISPATCHER)
+    def port_stats_reply_handler(self, ev):
+        """Gestisce risposte statistiche porte per monitoraggio link premium"""
+        dpid = ev.msg.datapath.id
+        
+        if dpid in self.premium_links:
+            for stat in ev.msg.body:
+                if stat.port_no == self.premium_links[dpid]['port']:
+                    # Calcola bitrate in Mbps
+                    duration = 1  # Assumiamo intervallo di 1 secondo
+                    bitrate_mbps = (stat.tx_bytes * 8) / (duration * 1000000)
+                    
+                    # Aggiorna utilizzo link premium
+                    self.premium_links[dpid]['usage_mbps'] = bitrate_mbps
+                    
+                    self.logger.debug(f"Link premium s{dpid} utilizzo: {bitrate_mbps:.2f} Mbps")
+
+    @set_ev_cls(ofp_event.EventOFPFlowStatsReply, MAIN_DISPATCHER)
+    def flow_stats_reply_handler(self, ev):
+        dpid = ev.msg.datapath.id
+        
+        for stat in ev.msg.body:
+            if stat.match.get('eth_src') and stat.match.get('eth_dst'):
+                src_mac = stat.match['eth_src']
+                dst_mac = stat.match['eth_dst']
+                
+                duration = stat.duration_sec + (stat.duration_nsec / 1000000000.0)
+                if duration > 0:
+                    bitrate_bps = (stat.byte_count * 8) / duration
+                    pps = stat.packet_count / duration
+                else:
+                    bitrate_bps = pps = 0
+
+                # Controllo sicuro delle azioni con supporto per flussi dinamici
+                try:
+                    has_actions = (len(stat.instructions) > 0 and 
+                                  hasattr(stat.instructions[0], 'actions') and
+                                  len(stat.instructions[0].actions) > 0)
+                    is_video = stat.priority == VIDEO_PRIORITY and has_actions
+                    is_dropped = stat.priority == VIDEO_PRIORITY and not has_actions
+                    is_dynamic = stat.priority == DYNAMIC_PRIORITY and has_actions
+                except (IndexError, AttributeError):
+                    is_video = False
+                    is_dropped = False
+                    is_dynamic = False
+                
+                flow_key = f"{self._get_host_name(src_mac)} -> {self._get_host_name(dst_mac)}"
+                
+                self.flow_stats[dpid][flow_key] = {
+                    'packet_count': stat.packet_count,
+                    'byte_count': stat.byte_count,
+                    'duration': duration,
+                    'bitrate_mbps': bitrate_bps / 1000000,
+                    'pps': pps,
+                    'priority': stat.priority,
+                    'is_video': is_video,
+                    'is_dropped': is_dropped,
+                    'is_dynamic': is_dynamic
+                }
+        
+        self._print_network_status()
+
+    def stop_monitoring(self):
+        self.monitor_active = False

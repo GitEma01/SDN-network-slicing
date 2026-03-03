@@ -1,0 +1,172 @@
+{
+  "dashboard": {
+    "id": null,
+    "title": "SDN Network Slicing - Real-time Monitoring",
+    "tags": ["sdn", "network", "slicing"],
+    "style": "dark",
+    "timezone": "browser",
+    "refresh": "5s",
+    "time": {
+      "from": "now-5m",
+      "to": "now"
+    },
+    "panels": [
+      {
+        "id": 1,
+        "title": "Network Topology Status",
+        "type": "stat",
+        "gridPos": {"h": 6, "w": 8, "x": 0, "y": 0},
+        "targets": [
+          {
+            "expr": "from(bucket: \"network_metrics\")\n  |> range(start: -1m)\n  |> filter(fn: (r) => r[\"_measurement\"] == \"global_metrics\")\n  |> filter(fn: (r) => r[\"_field\"] == \"total_switches\")\n  |> last()",
+            "refId": "A"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "color": {"mode": "thresholds"},
+            "unit": "short",
+            "thresholds": {
+              "steps": [
+                {"color": "red", "value": 0},
+                {"color": "green", "value": 6}
+              ]
+            }
+          }
+        },
+        "options": {
+          "colorMode": "background",
+          "graphMode": "none",
+          "textMode": "value_and_name"
+        }
+      },
+      {
+        "id": 2,
+        "title": "Active Video Flows",
+        "type": "stat", 
+        "gridPos": {"h": 6, "w": 8, "x": 8, "y": 0},
+        "targets": [
+          {
+            "expr": "from(bucket: \"network_metrics\")\n  |> range(start: -1m)\n  |> filter(fn: (r) => r[\"_measurement\"] == \"global_metrics\")\n  |> filter(fn: (r) => r[\"_field\"] == \"active_video_flows\")\n  |> last()",
+            "refId": "A"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "color": {"mode": "thresholds"},
+            "unit": "short",
+            "thresholds": {
+              "steps": [
+                {"color": "blue", "value": 0},
+                {"color": "green", "value": 1},
+                {"color": "orange", "value": 3}
+              ]
+            }
+          }
+        }
+      },
+      {
+        "id": 3,
+        "title": "Real-time Bitrate by Slice",
+        "type": "timeseries",
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 6},
+        "targets": [
+          {
+            "expr": "from(bucket: \"network_metrics\")\n  |> range(start: -5m)\n  |> filter(fn: (r) => r[\"_measurement\"] == \"network_flow\")\n  |> filter(fn: (r) => r[\"_field\"] == \"bitrate_mbps\")\n  |> group(columns: [\"slice_type\", \"flow_type\"])\n  |> aggregateWindow(every: 10s, fn: sum)",
+            "refId": "A"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "color": {"mode": "palette-classic"},
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "smooth",
+              "pointSize": 3
+            },
+            "unit": "Mbps"
+          },
+          "overrides": [
+            {
+              "matcher": {"id": "byRegexp", "options": ".*video.*"},
+              "properties": [
+                {"id": "color", "value": {"mode": "fixed", "fixedColor": "red"}}
+              ]
+            },
+            {
+              "matcher": {"id": "byRegexp", "options": ".*upper.*"},
+              "properties": [
+                {"id": "color", "value": {"mode": "fixed", "fixedColor": "blue"}}
+              ]
+            },
+            {
+              "matcher": {"id": "byRegexp", "options": ".*lower.*"},
+              "properties": [
+                {"id": "color", "value": {"mode": "fixed", "fixedColor": "green"}}
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "id": 4,
+        "title": "Flow Distribution by Switch",
+        "type": "piechart",
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 6},
+        "targets": [
+          {
+            "expr": "from(bucket: \"network_metrics\")\n  |> range(start: -1m)\n  |> filter(fn: (r) => r[\"_measurement\"] == \"switch_summary\")\n  |> filter(fn: (r) => r[\"_field\"] == \"total_flows\")\n  |> group(columns: [\"switch_id\"])\n  |> sum()",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "reduceOptions": {
+            "values": false,
+            "calcs": ["lastNotNull"],
+            "fields": ""
+          },
+          "pieType": "pie",
+          "displayLabels": ["name", "value"]
+        }
+      },
+      {
+        "id": 5,
+        "title": "Video vs Normal Traffic Timeline",
+        "type": "timeseries",
+        "gridPos": {"h": 6, "w": 24, "x": 0, "y": 14},
+        "targets": [
+          {
+            "expr": "from(bucket: \"network_metrics\")\n  |> range(start: -10m)\n  |> filter(fn: (r) => r[\"_measurement\"] == \"network_flow\")\n  |> filter(fn: (r) => r[\"_field\"] == \"packets_per_second\")\n  |> group(columns: [\"flow_type\"])\n  |> aggregateWindow(every: 15s, fn: mean)",
+            "refId": "A"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "color": {"mode": "palette-classic"},
+            "unit": "pps",
+            "custom": {
+              "drawStyle": "bars",
+              "barAlignment": 0
+            }
+          }
+        }
+      },
+      {
+        "id": 6,
+        "title": "Network Events Log",
+        "type": "logs",
+        "gridPos": {"h": 6, "w": 24, "x": 0, "y": 20},
+        "targets": [
+          {
+            "expr": "from(bucket: \"network_metrics\")\n  |> range(start: -30m)\n  |> filter(fn: (r) => r[\"_measurement\"] == \"topology_events\")\n  |> sort(columns: [\"_time\"], desc: true)\n  |> limit(n: 50)",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "showTime": true,
+          "sortOrder": "Descending"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+apiVersion: 1
+
+datasources:
+  - name: InfluxDB_SDN
+    uid: influxdb_sdn_only
+    type: influxdb
+    access: proxy
+    url: http://influxdb:8086
+    secureJsonData:
+      token: ntGJqlat8DzP1fK7FaRGX711a--LG5xRqwl8JOnVUs4f7UpufCjMCvrM77PLGb1oRYh8_wgdDktek4KUR8JSbA==
+    jsonData:
+      version: Flux
+      organization: sdn_org
+      defaultBucket: network_metrics
+      tlsSkipVerify: true
+    isDefault: true
+    editable: true
